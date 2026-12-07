@@ -112,12 +112,25 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-async function waitForSendCalls(count: number): Promise<void> {
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    if (mocks.sendNewPostNotificationEmail.mock.calls.length >= count) return;
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  }
-  throw new Error(`timed out waiting for ${count} notification send call(s)`);
+function pauseNextSend() {
+  const entered = deferred<void>();
+  const send = deferred<void>();
+  mocks.sendNewPostNotificationEmail.mockImplementationOnce(() => {
+    entered.resolve();
+    return send.promise;
+  });
+  return {
+    ...send,
+    // Synchronize with the actual SMTP entry point, not a polling deadline.
+    // If delivery exits early, report it instead of waiting for the test timeout.
+    waitUntilEntered: (run: Promise<unknown>) =>
+      Promise.race([
+        entered.promise,
+        run.then(() => {
+          throw new Error("notification delivery completed before entering SMTP");
+        }),
+      ]),
+  };
 }
 
 describeWithDatabase("notification delivery", () => {
@@ -713,10 +726,9 @@ describeWithDatabase("notification delivery", () => {
 
   it("completes the task when a post-transport operator failure is terminal", async () => {
     const { campaign, delivery, task } = await seedDelivery();
-    const slowSend = deferred<void>();
-    mocks.sendNewPostNotificationEmail.mockImplementationOnce(() => slowSend.promise);
+    const slowSend = pauseNextSend();
     const run = handleNotificationDeliveryTask(task);
-    await waitForSendCalls(1);
+    await slowSend.waitUntilEntered(run);
     // The delivery crosses NOTIFICATION_DELIVERY_MAX_AGE_HOURS while the SMTP
     // call is in flight, so the operator failure lands terminal.
     await db
@@ -834,13 +846,11 @@ describeWithDatabase("notification delivery", () => {
 
   it("fences a stale permanent failure after a newer retry is accepted", async () => {
     const first = await seedDelivery();
-    const firstSend = deferred<void>();
-    mocks.sendNewPostNotificationEmail
-      .mockImplementationOnce(() => firstSend.promise)
-      .mockResolvedValueOnce(undefined);
+    const firstSend = pauseNextSend();
+    mocks.sendNewPostNotificationEmail.mockResolvedValueOnce(undefined);
 
     const staleRun = handleNotificationDeliveryTask(first.task);
-    await waitForSendCalls(1);
+    await firstSend.waitUntilEntered(staleRun);
 
     await db
       .update(tasks)
@@ -872,13 +882,11 @@ describeWithDatabase("notification delivery", () => {
 
   it("fences a stale accepted send after a newer retry is permanently rejected", async () => {
     const first = await seedDelivery();
-    const firstSend = deferred<void>();
-    mocks.sendNewPostNotificationEmail
-      .mockImplementationOnce(() => firstSend.promise)
-      .mockRejectedValueOnce(new MailDeliveryError("permanent"));
+    const firstSend = pauseNextSend();
+    mocks.sendNewPostNotificationEmail.mockRejectedValueOnce(new MailDeliveryError("permanent"));
 
     const staleRun = handleNotificationDeliveryTask(first.task);
-    await waitForSendCalls(1);
+    await firstSend.waitUntilEntered(staleRun);
 
     await db
       .update(tasks)
@@ -1079,12 +1087,11 @@ describeWithDatabase("notification delivery", () => {
   it("leaves stale final-attempt fallback rows untouched when the fence is lost", async () => {
     const { delivery, task } = await seedDelivery();
     const finalTask = await markTaskAsFinalAttempt(task);
-    const slowSend = deferred<void>();
-    mocks.sendNewPostNotificationEmail.mockImplementationOnce(() => slowSend.promise);
+    const slowSend = pauseNextSend();
     const fault = injectFinalizerFault("accepted");
 
     const run = handleNotificationDeliveryTask(finalTask);
-    await waitForSendCalls(1);
+    await slowSend.waitUntilEntered(run);
     await db.update(tasks).set({ status: "dead" }).where(eq(tasks.id, task.id));
     slowSend.resolve();
 
@@ -1104,11 +1111,10 @@ describeWithDatabase("notification delivery", () => {
   it("keeps swept lease_expired attempts immutable against late stale-worker outcomes", async () => {
     const sweepAt = new Date(Date.now() + 60_000);
     const { delivery, task } = await seedDelivery();
-    const slowSend = deferred<void>();
-    mocks.sendNewPostNotificationEmail.mockImplementationOnce(() => slowSend.promise);
+    const slowSend = pauseNextSend();
 
     const staleRun = handleNotificationDeliveryTask(task);
-    await waitForSendCalls(1);
+    await slowSend.waitUntilEntered(staleRun);
 
     // The worker stalls in SMTP long enough to exhaust its final lease.
     await db
@@ -1148,13 +1154,10 @@ describeWithDatabase("notification delivery", () => {
   // finish holds the task first, the sweep queues behind it, and both commit.
   async function raceSweepAgainstLateFinish(finishOutcome: "accepted" | "permanent" | "transient") {
     const { campaign, delivery, task } = await seedDelivery();
-    const slowSend = deferred<void>();
-    mocks.sendNewPostNotificationEmail.mockImplementationOnce(() => slowSend.promise);
+    const slowSend = pauseNextSend();
 
     const staleRun = handleNotificationDeliveryTask(task);
-    // The rejection is asserted later, after the race resolves.
-    staleRun.catch(() => {});
-    await waitForSendCalls(1);
+    await slowSend.waitUntilEntered(staleRun);
 
     await db
       .update(tasks)
